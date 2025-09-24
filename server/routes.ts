@@ -241,17 +241,32 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (error instanceof Error) {
         if (error.message.includes('quota') || error.message.includes('API key')) {
           return res.status(429).json({ 
-            error: 'API quota exceeded or invalid key. Please try again later.' 
+            error: 'Đã vượt quota hoặc API key không hợp lệ. Vui lòng thử lại sau.' 
           });
         }
         if (error.message.includes('timeout')) {
           return res.status(408).json({ 
-            error: 'Request timeout. Please try again with a smaller image.' 
+            error: 'Hết thời gian chờ. Vui lòng thử lại với hình ảnh nhỏ hơn.' 
+          });
+        }
+        if (error.message.includes('HTTP 404')) {
+          return res.status(400).json({ 
+            error: 'Không thể tải hình ảnh từ URL này. Vui lòng kiểm tra lại URL.' 
+          });
+        }
+        if (error.message.includes('Invalid content type')) {
+          return res.status(400).json({ 
+            error: 'URL không phải là hình ảnh hợp lệ. Vui lòng sử dụng URL hình ảnh trực tiếp.' 
+          });
+        }
+        if (error.message.includes('Failed to analyze image from URL')) {
+          return res.status(400).json({ 
+            error: 'Không thể phân tích hình ảnh từ URL này. Vui lòng thử URL khác.' 
           });
         }
       }
       
-      res.status(500).json({ error: 'Failed to analyze image' });
+      res.status(500).json({ error: 'Lỗi hệ thống. Vui lòng thử lại sau.' });
     }
   });
 

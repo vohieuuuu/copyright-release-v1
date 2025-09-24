@@ -42,9 +42,30 @@ export class ImageAnalysisService {
 
   async analyzeImageFromUrl(url: string): Promise<ImageMetadata> {
     try {
-      const response = await fetch(url);
+      // Create AbortController for timeout
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      
+      const response = await fetch(url, {
+        headers: {
+          'User-Agent': 'ImageOrigin/1.0 (Image Analysis Bot)',
+          'Accept': 'image/*,*/*;q=0.9',
+          'Referer': 'https://imageorigin.com',
+        },
+        redirect: 'follow',
+        signal: controller.signal
+      });
+      
+      clearTimeout(timeoutId);
+      
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      }
+      
+      // Check content type
+      const contentType = response.headers.get('content-type');
+      if (!contentType || !contentType.startsWith('image/')) {
+        throw new Error(`Invalid content type: ${contentType || 'unknown'}. Expected image/*`);
       }
       
       const buffer = Buffer.from(await response.arrayBuffer());
