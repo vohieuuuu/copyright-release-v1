@@ -21,7 +21,7 @@ const upload = multer({
     if (allowedTypes.includes(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error('Only JPG, PNG, and WebP images are allowed'));
+      cb(new Error('Chỉ hỗ trợ định dạng JPG, PNG và WebP'));
     }
   }
 });
@@ -41,7 +41,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post('/api/upload', upload.single('image'), async (req, res) => {
     try {
       if (!req.file) {
-        return res.status(400).json({ error: 'No image file provided' });
+        return res.status(400).json({ error: 'Vui lòng chọn file hình ảnh' });
       }
 
       const uploadId = req.file.filename;
@@ -63,7 +63,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
     } catch (error) {
       console.error('Upload error:', error);
-      res.status(500).json({ error: 'Failed to process uploaded image' });
+      
+      if (error instanceof Error) {
+        if (error.message.includes('File too large')) {
+          return res.status(400).json({ error: 'File quá lớn. Kích thước tối đa là 10MB.' });
+        }
+        if (error.message.includes('Chỉ hỗ trợ định dạng')) {
+          return res.status(400).json({ error: error.message });
+        }
+      }
+      
+      res.status(500).json({ error: 'Lỗi xử lý file. Vui lòng thử lại.' });
     }
   });
 
@@ -86,9 +96,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // Analyze image based on input type
       if (validatedData.imageUrl) {
-        imageMetadata = await imageAnalysis.analyzeImageFromUrl(validatedData.imageUrl);
-        const response = await fetch(validatedData.imageUrl);
-        imageBuffer = Buffer.from(await response.arrayBuffer());
+        const result = await imageAnalysis.analyzeImageFromUrl(validatedData.imageUrl);
+        imageMetadata = result.metadata;
+        imageBuffer = result.buffer;
       } else if (validatedData.uploadId) {
         const filePath = path.join('uploads', validatedData.uploadId);
         imageMetadata = await imageAnalysis.analyzeImage(filePath);
@@ -103,7 +113,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
         }, 60000); // Delete after 1 minute
       } else {
-        return res.status(400).json({ error: 'Either imageUrl or uploadId must be provided' });
+        return res.status(400).json({ error: 'Vui lòng cung cấp URL hình ảnh hoặc upload file' });
       }
 
       // Update query with image metadata
@@ -262,6 +272,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (error.message.includes('Failed to analyze image from URL')) {
           return res.status(400).json({ 
             error: 'Không thể phân tích hình ảnh từ URL này. Vui lòng thử URL khác.' 
+          });
+        }
+        if (error.message.includes('Invalid protocol')) {
+          return res.status(400).json({ 
+            error: 'URL không hợp lệ. Chỉ hỗ trợ HTTP và HTTPS.' 
+          });
+        }
+        if (error.message.includes('Access to private networks')) {
+          return res.status(400).json({ 
+            error: 'Không thể truy cập mạng nội bộ.' 
+          });
+        }
+        if (error.message.includes('Image too large')) {
+          return res.status(400).json({ 
+            error: 'Hình ảnh quá lớn. Kích thước tối đa là 10MB.' 
           });
         }
       }

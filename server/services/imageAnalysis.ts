@@ -40,8 +40,28 @@ export class ImageAnalysisService {
     }
   }
 
-  async analyzeImageFromUrl(url: string): Promise<ImageMetadata> {
+  async analyzeImageFromUrl(url: string): Promise<{ metadata: ImageMetadata; buffer: Buffer }> {
     try {
+      // Security: Check URL protocol and host
+      const parsedUrl = new URL(url);
+      if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+        throw new Error('Invalid protocol. Only HTTP and HTTPS are allowed.');
+      }
+      
+      // Block private IP ranges and localhost
+      const hostname = parsedUrl.hostname.toLowerCase();
+      if (hostname === 'localhost' || 
+          hostname.startsWith('127.') ||
+          hostname.startsWith('10.') ||
+          hostname.startsWith('192.168.') ||
+          hostname.match(/^172\.(1[6-9]|2[0-9]|3[01])\./) ||
+          hostname.startsWith('169.254.') ||
+          hostname === '::1' ||
+          hostname.startsWith('fc00:') ||
+          hostname.startsWith('fe80:')) {
+        throw new Error('Access to private networks is not allowed.');
+      }
+      
       // Create AbortController for timeout
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 15000);
@@ -68,7 +88,18 @@ export class ImageAnalysisService {
         throw new Error(`Invalid content type: ${contentType || 'unknown'}. Expected image/*`);
       }
       
+      // Check content length to prevent large downloads
+      const contentLength = response.headers.get('content-length');
+      if (contentLength && parseInt(contentLength) > 10 * 1024 * 1024) { // 10MB limit
+        throw new Error('Image too large. Maximum size is 10MB.');
+      }
+      
       const buffer = Buffer.from(await response.arrayBuffer());
+      
+      // Final size check after download
+      if (buffer.length > 10 * 1024 * 1024) {
+        throw new Error('Image too large. Maximum size is 10MB.');
+      }
       
       // Get image metadata with Sharp
       const metadata = await sharp(buffer).metadata();
@@ -79,7 +110,7 @@ export class ImageAnalysisService {
       // Generate pHash (simplified implementation)
       const pHash = await this.generatePHash(buffer);
       
-      return {
+      const imageMetadata = {
         width: metadata.width || 0,
         height: metadata.height || 0,
         format: metadata.format || 'unknown',
@@ -87,9 +118,15 @@ export class ImageAnalysisService {
         pHash,
         exifData,
       };
+      
+      return {
+        metadata: imageMetadata,
+        buffer
+      };
     } catch (error) {
       console.error('Error analyzing image from URL:', error);
-      throw new Error('Failed to analyze image from URL');
+      // Re-throw original error to preserve specific error messages
+      throw error;
     }
   }
 
