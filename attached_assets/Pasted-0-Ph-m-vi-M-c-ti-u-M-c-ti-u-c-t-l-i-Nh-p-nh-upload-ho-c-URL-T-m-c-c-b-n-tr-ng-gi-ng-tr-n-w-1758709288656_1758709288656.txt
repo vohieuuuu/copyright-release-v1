@@ -1,0 +1,407 @@
+0) Phạm vi & Mục tiêu
+
+Mục tiêu cốt lõi
+
+Nhập ảnh (upload hoặc URL) → Tìm các bản trùng/giống trên web → xếp hạng “nguồn gốc có khả năng cao”.
+
+Suy luận ngày đăng đầu tiên đáng tin (first-seen/publish date) kèm bằng chứng.
+
+Trả báo cáo có thể kiểm chứng (URLs, thẻ meta, Wayback snapshot, EXIF, pHash, kích thước…).
+
+Cảnh báo rủi ro pháp lý và đề xuất hành động (xin phép, tìm license, liên hệ stock/tác giả).
+
+Không nằm trong phạm vi
+
+Khẳng định pháp lý “ai sở hữu bản quyền” 100%—công cụ chỉ đưa bằng chứng & xác suất/độ tin cậy.
+
+Thực hiện khiếu nại/DMCA thay người dùng.
+
+Người dùng mục tiêu
+
+Doanh nghiệp nội dung/marketing, bộ phận pháp chế, biên tập viên, designer, social admin.
+
+KPI/Success Metrics
+
+≥ 85% case có “nguồn khả tín” (top-3) trong vòng ≤ 15s cho ảnh ≤ 3MB.
+
+≥ 80% case có ngày đăng suy luận được (có ≥ 2 tín hiệu nhất quán).
+
+Tỷ lệ khiếu nại bản quyền phát sinh sau dùng công cụ: ↓ theo thời gian.
+
+1) Tính năng & User Stories
+1.1 Tính năng cốt lõi (Must-have)
+
+Nhập ảnh/URL
+
+Upload file (JPG/PNG/WebP ≤ 10MB).
+
+Hoặc dán URL ảnh.
+
+Phân tích nội bộ
+
+Trích EXIF/IPTC/XMP (DateTimeOriginal, Artist, Copyright, Creator).
+
+Tạo pHash + kích thước (W×H).
+
+Reverse Image Search (tối thiểu 1 nguồn)
+
+Google Cloud Vision – Web Detection (pages/full/partial matches).
+
+(Có thể cấu hình: Bing Visual Search, TinEye API).
+
+Thu thập tín hiệu ngày tháng
+
+Parse thẻ meta (article:published_time, datePublished, og:updated_time, …).
+
+Tìm ngày hiển thị trong nội dung (regex chuẩn hóa múi giờ).
+
+HTTP HEAD: Last-Modified (ảnh + trang).
+
+Wayback Machine (CDX API): first snapshot (trang & URL ảnh).
+
+(Nếu có) RSS/Atom: pubDate, updated.
+
+Xếp hạng “nguồn gốc” & chọn “ngày sớm nhất đáng tin”
+
+Heuristic domain priority (stock > author > portfolio > news > social > aggregator).
+
+Chấm điểm theo: loại domain, ngày sớm nhất, số nguồn xác nhận, độ phân giải, nhất quán với EXIF, sự hiện diện watermark/logo.
+
+Báo cáo kết quả
+
+Top-N candidates với điểm, bằng chứng, ngày, kích thước ảnh phát hiện.
+
+Best Original + First-Seen Date + Confidence.
+
+JSON/CSV xuất và UI xem chi tiết.
+
+Cảnh báo rủi ro & khuyến nghị (liên hệ stock/tác giả, xin license).
+
+Lưu lịch sử truy vết
+
+Lưu fingerprint ảnh, kết quả, cache các nguồn (để tăng tốc lần sau).
+
+1.2 Tính năng nâng cao (Should-have)
+
+Hợp nhất nhiều công cụ tìm kiếm (Vision + Bing + TinEye) để tăng coverage.
+
+OCR watermark (pytesseract) + logo detection (Vision Logo) để nhận diện dấu bản quyền/stock.
+
+oEmbed/API mạng xã hội (YouTube/Flickr/X/Instagram – nếu có token) để lấy created_at.
+
+Crawler nhẹ (respect robots.txt) để lấy đoạn trích có chữ “©”, “license”.
+
+Tải snapshot Wayback để lưu lại bản chứng cứ (hash + link snapshot).
+
+1.3 Nice-to-have
+
+Dashboard quản trị: thống kê số ca tìm thấy nguồn/không, latency, tỉ lệ trùng stock.
+
+Policy rule engine (VD: nếu domain nằm trong blocklist → cảnh báo đỏ).
+
+Export báo cáo PDF có dấu thời gian (timestamp) + hash (SHA-256) cho từng chứng cứ.
+
+2) Luồng nghiệp vụ (Flow)
+
+Flow chính
+
+User upload/dán URL → 2) Backend chuẩn hóa ảnh, EXIF, pHash → 3) Reverse search (song song)
+→ 4) Thu tín hiệu ngày (meta/HTTP/Wayback/RSS) cho từng kết quả → 5) Xếp hạng & chọn
+→ 6) Trả JSON + UI → 7) Lưu cache/log/metrics.
+
+Timeouts/SLAs đề xuất
+
+Tổng thời gian mục tiêu: ≤ 15s (P50), ≤ 30s (P95).
+
+Mỗi nguồn (Vision/Bing/TinEye/Wayback) timeout 4–6s, retry 1 lần.
+
+3) Thuật toán & Heuristic chấm điểm
+3.1 Phân loại domain (ví dụ)
+
+stock: shutterstock, adobe, gettyimages, istockphoto…
+
+author: domain riêng tác giả (match brand/tên trong EXIF/Byline nếu có).
+
+portfolio: behance, dribbble, artstation, 500px, flickr.
+
+news: tên báo chí lớn.
+
+social: facebook, instagram, x.com, tiktok, pinterest.
+
+aggregator/board: reddit, forums, wallpaper sites.
+
+unknown.
+
+3.2 Tín hiệu ngày (ưu tiên)
+
+article:published_time, datePublished (ISO8601)
+
+RSS/Atom pubDate/updated
+
+Wayback first snapshot (trang + URL ảnh)
+
+Last-Modified (page/image)
+
+EXIF DateTimeOriginal (nếu còn & hợp lý)
+
+Regex ngày trong nội dung + đường dẫn (YYYY/MM/…) — chỉ hỗ trợ.
+
+3.3 Công thức điểm (gợi ý)
+score = w_dom*dom_score + w_time*time_score + w_consistency*consistency_score
+        + w_res*res_score + w_evidence*evidence_score - penalties
+
+
+dom_score: map theo domain_type (stock=1.00, author=0.95, portfolio=0.9, news=0.75, social=0.6, aggregator=0.4, unknown=0.3).
+
+time_score: càng sớm càng cao (normalize theo min/max trong tập).
+
+consistency_score: ngày được ≥ 2 nguồn xác nhận (+0.1~0.2), gần EXIF ±72h (+0.08).
+
+res_score: ảnh lớn hơn → +0.0 ~ +0.2.
+
+evidence_score: có Wayback + meta chuẩn → +0.1, có RSS → +0.05, có Last-Modified → +0.03.
+
+penalties: domain xấu/aggregator, ngày thiếu chuẩn (string mơ hồ), nội dung “repost”, watermark lạ, v.v.
+
+Confidence (0–1) là chuẩn hóa của score top-1 và chênh lệch với top-2.
+
+4) Kiến trúc hệ thống
+4.1 Thành phần
+
+API Gateway (REST/JSON).
+
+Service “Analyzer” (Python/Node): EXIF, pHash, orchestrator gọi các providers.
+
+Providers (module):
+
+google_vision_provider, bing_visual_provider, tineye_provider.
+
+wayback_provider, rss_provider, http_header_provider, social_resolver.
+
+html_parser (BeautifulSoup/Cheerio) trích meta & regex ngày.
+
+Store
+
+PostgreSQL (kết quả, candidates, evidence).
+
+S3/Blob (ảnh upload, snapshot HTML, Wayback link).
+
+Redis (cache query theo pHash, URL).
+
+Worker/Queue (Celery/BullMQ): chạy song song, retry, rate limit.
+
+Dashboard (Next.js/React) + Auth (SSO/OAuth2).
+
+Observability: Prometheus/Grafana, OpenTelemetry; logging (ELK/Cloud Logging).
+
+4.2 Triển khai
+
+Docker + Compose/Kubernetes.
+
+Secrets: quản lý bằng Vault/Cloud Secret.
+
+Vùng thời gian chuẩn: UTC trong backend, hiển thị theo Asia/Bangkok (UTC+7).
+
+5) API Spec (đề xuất)
+5.1 POST /api/check
+
+Body
+
+{
+  "image_url": "https://…", 
+  "upload_id": null,
+  "providers": ["vision","wayback","rss","http"],
+  "max_candidates": 25,
+  "timeout_sec": 20,
+  "need_snapshot": true
+}
+
+
+Response (rút gọn)
+
+{
+  "query": {
+    "phash": "a1b2…",
+    "exif": {"DateTimeOriginal":"2020-06-02T21:05:12+07:00","Artist":"Jane Doe"},
+    "size": [1920,1080]
+  },
+  "candidates": [
+    {
+      "url": "https://author.com/post/123",
+      "domain_type": "author",
+      "image_size": [2048,1365],
+      "dates": {
+        "meta_published": "2020-06-03T10:42:00+07:00",
+        "rss_pubdate": "2020-06-03T10:44:00+07:00",
+        "wayback_first_page": "2020-06-03T03:12:00Z",
+        "http_last_modified_page": "2020-06-03T03:15:00Z"
+      },
+      "evidence": ["meta.article:published_time","rss.pubDate","wayback.page"],
+      "score": 0.86
+    }
+  ],
+  "best_original": {
+    "url": "https://author.com/post/123",
+    "first_seen_date_utc": "2020-06-03T03:12:00Z",
+    "first_seen_date_local": "2020-06-03T10:12:00+07:00",
+    "confidence": 0.86,
+    "rationale": "author domain + earliest meta date corroborated by RSS & Wayback"
+  },
+  "warnings": ["No TinEye result; consider enabling TinEye provider."],
+  "processing_ms": 8120
+}
+
+5.2 GET /api/report/{id}
+
+Lấy kết quả chi tiết, bao gồm dumps (trích đoạn HTML, headers, link Wayback, hash).
+
+5.3 POST /api/batch
+
+Nhận danh sách URL ảnh → trả kết quả async (webhook/callback hoặc polling).
+
+5.4 Webhook /webhook/callback
+
+(Tuỳ chọn) để báo kết quả batch.
+
+6) Mẫu dữ liệu (DB)
+Bảng queries
+
+id (UUID), created_at, status, input_type (upload/url), phash, exif_json, img_w, img_h, cost_estimate.
+
+Bảng candidates
+
+id, query_id, url, domain_type, img_w, img_h, dates_json, evidence_json, score, rank.
+
+Bảng snapshots
+
+id, candidate_id, source (wayback/html/header), sha256, storage_path, created_at.
+
+Bảng metrics
+
+id, query_id, latency_ms, provider_breakdown_json, cache_hits.
+
+7) Bảo mật, Tuân thủ & Pháp lý
+
+Tuân thủ ToS nhà cung cấp (Google/Azure/TinEye). Không scrape trái phép Google Images.
+
+Robots.txt: crawler nội bộ phải tôn trọng; chỉ lấy meta nhẹ, không tải ồ ạt.
+
+Rate limit & backoff, key rotation, IP allowlist nếu cần.
+
+Dữ liệu người dùng: mã hóa at-rest (S3 SSE/KMS) & in-transit (HTTPS).
+
+Xóa dữ liệu: cấu hình TTL cho ảnh upload tạm (ví dụ 7–30 ngày).
+
+Lưu bằng chứng: hash + timestamp để phục vụ audit nội bộ.
+
+Disclaimer rõ ràng: kết quả là đề xuất kỹ thuật, không thay thế tư vấn pháp lý.
+
+8) Hiệu năng & Khả năng mở rộng
+
+Cache theo pHash: nếu pHash trùng ≥ 0.95 → trả kết quả cache tức thì.
+
+Song song providers (async IO): tối đa N kết nối ra (thực tế 8–16).
+
+Queue/Workers cho batch; scale ngang bằng số worker.
+
+Circuit breaker từng provider (đứt 1 nguồn vẫn trả kết quả phần còn lại).
+
+9) Giám sát & Logging
+
+Metrics: thời gian từng provider, tỉ lệ có meta date, tỉ lệ có Wayback, tỉ lệ có best_original.
+
+Logs: request id, lỗi parse, timeout, HTTP status từng nguồn.
+
+Alerts: error rate > X%, latency P95 > ngưỡng.
+
+10) UI/UX yêu cầu
+
+Trang Upload/URL Input + drag-and-drop.
+
+Kết quả:
+
+Panel “Best Original” (URL + ngày + confidence + badges: meta, wayback, rss, exif, lm).
+
+Bảng Top-N Candidates (domain, ngày sớm nhất, điểm, kích thước ảnh phát hiện).
+
+Timeline các ngày/tín hiệu (EXIF vs meta vs wayback…).
+
+Nút Export JSON/PDF.
+
+Warnings & Next actions (gợi ý xin phép/kiểm tra stock).
+
+Hỗ trợ ngôn ngữ Việt/Anh; múi giờ hiển thị Asia/Bangkok (UTC+7).
+
+Trạng thái loading với tiến độ (providers nào đã trả).
+
+11) Kiểm thử & Chấp nhận
+
+Test Cases chính
+
+Ảnh có stock page (Shutterstock) → phát hiện domain=stock, meta có ngày.
+
+Ảnh tác giả blog (có RSS + Wayback) → hợp nhất ngày.
+
+Ảnh bị strip EXIF → vẫn trả ngày từ web.
+
+Ảnh bị re-upload nhiều nơi → chọn được earliest trustworthy.
+
+Ảnh không tìm thấy → trả kết quả “insufficient evidence” + hướng dẫn.
+
+Acceptance Criteria
+
+Với 50 mẫu chuẩn (golden set), hệ thống tìm đúng nguồn gốc hợp lý trong top-3 ≥ 85%.
+
+Thời gian trả P50 ≤ 15s; P95 ≤ 30s (ảnh ≤ 3MB).
+
+JSON output đúng schema; UI hiển thị timezone chính xác.
+
+12) Lộ trình triển khai (đề xuất)
+
+Sprint 1 (POC 1–2 tuần)
+
+Upload/URL → EXIF+pHash → Google Vision Web Detection → Wayback → Meta parser → Ranking tối thiểu → JSON trả về.
+
+Sprint 2
+
+Thêm Bing/TinEye (tùy license), RSS fetcher, HTTP header parser, Timeline UI, Export JSON.
+
+Sprint 3
+
+OCR watermark + Logo detection, Batch API + webhook, Cache/Redis, Dashboard.
+
+Sprint 4
+
+Policy engine, PDF report có hash, oEmbed social, Alerting/Monitoring hoàn chỉnh.
+
+13) Rủi ro & Giảm thiểu
+
+API rate limits/chi phí: dùng cache mạnh, giới hạn kích thước ảnh, batch cửa sổ, cấu hình provider ưu tiên.
+
+Dữ liệu ngày không nhất quán: hợp nhất đa tín hiệu + thresholds + hiển thị “confidence” minh bạch.
+
+ToS/Pháp lý: chỉ dùng API chính thức; crawler tôn trọng robots; lưu disclaimer.
+
+Mạng xã hội hạn chế: ưu tiên oEmbed/API chính thức; chấp nhận “no data” khi bị chặn.
+
+Ảnh chỉnh sửa mạnh: dùng pHash + match “partial/visuallySimilar” + scoring linh hoạt.
+
+14) Checklist triển khai nhanh
+
+ Khoá API: Google Vision, (tuỳ chọn) Bing, TinEye.
+
+ Modules: exif, pHash, providers, parser, wayback, http headers, rss.
+
+ Orchestrator async + timeouts + retries.
+
+ Scoring/ranking + confidence.
+
+ DB schema + migrations.
+
+ REST endpoints + OpenAPI spec.
+
+ UI MVP + Export JSON.
+
+ Logs/Metrics + Alerts.
+
+ Golden test set + acceptance run.
