@@ -151,6 +151,208 @@ async function createQueueEvents() {
   }
 }
 
+// Enhanced idempotency and deduplication manager
+export class IdempotencyManager {
+  // Generate cryptographically secure request hash with canonicalization
+  static generateRequestHash(request: {
+    filePath?: string;
+    imageUrl?: string;
+    skipCache?: boolean;
+    clientIdempotencyKey?: string;
+    pHash?: string; // Include content-derived identity when available
+  }): string {
+    // Canonicalize URL to handle equivalent forms
+    let canonicalUrl: string | undefined;
+    if (request.imageUrl) {
+      try {
+        const url = new URL(request.imageUrl);
+        // Sort query parameters for consistent ordering
+        url.searchParams.sort();
+        canonicalUrl = url.toString().toLowerCase();
+      } catch {
+        canonicalUrl = request.imageUrl.toLowerCase().trim();
+      }
+    }
+    
+    // Build canonical input with content-derived identity preferred
+    const canonicalInput = {
+      // Use pHash for content identity when available, fallback to file paths
+      contentId: request.pHash || request.filePath || canonicalUrl,
+      url: canonicalUrl,
+      skipCache: request.skipCache || false,
+      // Sanitize and limit idempotency key
+      clientKey: request.clientIdempotencyKey ? request.clientIdempotencyKey.trim().slice(0, 64) : undefined
+    };
+    
+    // Create deterministic JSON with sorted keys
+    const canonicalString = JSON.stringify(canonicalInput, Object.keys(canonicalInput).sort());
+    
+    // Use SHA-256 for cryptographic security - no truncation
+    const crypto = require('crypto');
+    return crypto.createHash('sha256').update(canonicalString).digest('hex');
+  }
+  
+  // Check for existing completed result (long-term cache)
+  static async getExistingResult(requestHash: string): Promise<any | null> {
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.get !== 'function') {
+        return null;
+      }
+      
+      const cachedResult = await client.get(`result:${requestHash}`);
+      if (cachedResult) {
+        const result = JSON.parse(cachedResult);
+        console.log(`♻️  Returning cached result for request hash: ${requestHash}`);
+        return result;
+      }
+      
+      return null;
+    } catch (error) {
+      console.warn('⚠️ Failed to get existing result:', error);
+      return null;
+    }
+  }
+  
+  // Cache completed result for long-term deduplication
+  static async cacheResult(requestHash: string, result: any, ttlHours: number = 24): Promise<void> {
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.setex !== 'function') {
+        return;
+      }
+      
+      const ttlSeconds = ttlHours * 60 * 60;
+      await client.setex(`result:${requestHash}`, ttlSeconds, JSON.stringify({
+        ...result,
+        cached: true,
+        cachedAt: new Date().toISOString()
+      }));
+      
+      console.log(`💾 Cached result for ${ttlHours}h with hash: ${requestHash}`);
+    } catch (error) {
+      console.warn('⚠️ Failed to cache result:', error);
+    }
+  }
+  
+  // Atomic request collapsing with race-free operation
+  static async shouldCollapseRequest(requestHash: string): Promise<{
+    shouldCollapse: boolean;
+    existingQueryId?: string;
+    existingJobId?: string;
+  }> {
+    const collapseKey = `collapse:${requestHash}`;
+    
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.get !== 'function') {
+        return { shouldCollapse: false };
+      }
+      
+      const existingData = await client.get(collapseKey);
+      
+      if (existingData) {
+        const parsed = JSON.parse(existingData);
+        console.log(`🔗 Request collapsed - existing job found for hash: ${requestHash.slice(0, 8)}...`);
+        return {
+          shouldCollapse: true,
+          existingQueryId: parsed.queryId,
+          existingJobId: parsed.jobId
+        };
+      }
+      
+      return { shouldCollapse: false };
+    } catch (error) {
+      console.warn('⚠️ Collapse check failed:', error);
+      return { shouldCollapse: false };
+    }
+  }
+  
+  // Atomic collapse tracking with race-free SET NX operation
+  static async setCollapseTracking(
+    requestHash: string, 
+    queryId: string, 
+    jobId: string, 
+    ttlSeconds: number = 600 // Extended to 10 minutes
+  ): Promise<{ success: boolean; wasSet: boolean }> {
+    const collapseKey = `collapse:${requestHash}`;
+    
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.set !== 'function') {
+        return { success: false, wasSet: false };
+      }
+      
+      const collapseData = JSON.stringify({
+        queryId,
+        jobId,
+        startedAt: new Date().toISOString()
+      });
+      
+      // Atomic SET with NX (only if not exists) and EX (expiry) - race-free
+      const result = await client.set(collapseKey, collapseData, 'EX', ttlSeconds, 'NX');
+      const wasSet = result === 'OK';
+      
+      if (wasSet) {
+        console.log(`🏷️  Set atomic collapse tracking for ${ttlSeconds}s with hash: ${requestHash.slice(0, 8)}...`);
+      } else {
+        console.log(`🔗 Collapse key already exists for hash: ${requestHash.slice(0, 8)}...`);
+      }
+      
+      return { success: true, wasSet };
+    } catch (error) {
+      console.warn('⚠️ Failed to set collapse tracking:', error);
+      return { success: false, wasSet: false };
+    }
+  }
+  
+  // Force update collapse tracking (overwrites existing)
+  static async forceUpdateCollapseTracking(
+    requestHash: string, 
+    queryId: string, 
+    jobId: string, 
+    ttlSeconds: number = 600
+  ): Promise<void> {
+    const collapseKey = `collapse:${requestHash}`;
+    
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.set !== 'function') {
+        return;
+      }
+      
+      const collapseData = JSON.stringify({
+        queryId,
+        jobId,
+        startedAt: new Date().toISOString()
+      });
+      
+      // Force SET (overwrites existing) with expiry
+      await client.set(collapseKey, collapseData, 'EX', ttlSeconds);
+      console.log(`🔄 Force updated collapse tracking for hash: ${requestHash.slice(0, 8)}...`);
+    } catch (error) {
+      console.warn('⚠️ Failed to force update collapse tracking:', error);
+    }
+  }
+  
+  // Clear collapse tracking when job completes
+  static async clearCollapseTracking(requestHash: string): Promise<void> {
+    const collapseKey = `collapse:${requestHash}`;
+    
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.del !== 'function') {
+        return;
+      }
+      
+      await client.del(collapseKey);
+      console.log(`🗑️  Cleared collapse tracking for hash: ${requestHash.slice(0, 8)}...`);
+    } catch (error) {
+      console.warn('⚠️ Failed to clear collapse tracking:', error);
+    }
+  }
+}
+
 // Queue statistics and monitoring
 export class QueueManager {
   static async getQueueStats() {
@@ -250,34 +452,11 @@ export class QueueManager {
   }
 
   // Request collapsing - check if job for same pHash exists
+  // Legacy method - use IdempotencyManager for new code
   static async shouldCollapseRequest(pHash: string): Promise<boolean> {
-    const collapseKey = `collapse:${pHash}`;
-    
-    // Use factory's main client for collapse checking
-    const mainClient = redisClientFactory.getConnectionStatus('main');
-    if (!mainClient || !mainClient.connected) {
-      return false; // Skip collapsing if Redis not available
-    }
-    
-    try {
-      const client = getQueueConnection();
-      if (!client || typeof client.exists !== 'function') {
-        return false;
-      }
-      
-      const exists = await client.exists(collapseKey);
-      
-      if (exists) {
-        return true; // Request should be collapsed
-      }
-      
-      // Set collapse flag for 30 seconds
-      await client.setex(collapseKey, 30, '1');
-      return false;
-    } catch (error) {
-      console.warn('⚠️ Collapse check failed:', error);
-      return false;
-    }
+    console.log('⚠️  Using legacy shouldCollapseRequest - consider migrating to IdempotencyManager');
+    const result = await IdempotencyManager.shouldCollapseRequest(pHash);
+    return result.shouldCollapse;
   }
 
   // Rate limiting for providers

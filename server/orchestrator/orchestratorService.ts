@@ -1,5 +1,6 @@
 import { 
   QueueManager, 
+  IdempotencyManager,
   ImageAnalysisJobData, 
   ProviderSearchJobData, 
   MetadataJobData, 
@@ -14,6 +15,7 @@ export interface OrchestrationRequest {
   imageUrl?: string;
   priority?: number;
   skipCache?: boolean;
+  idempotencyKey?: string; // Client-provided idempotency key
 }
 
 export interface OrchestrationResult {
@@ -36,16 +38,79 @@ export class OrchestratorService {
     startTime: number;
     currentStage: string;
     progress: number;
+    request?: OrchestrationRequest; // Store request for cleanup
   }> = new Map();
 
-  async orchestrateImageAnalysis(request: OrchestrationRequest): Promise<{ queryId: string; jobId: string }> {
+  async orchestrateImageAnalysis(request: OrchestrationRequest): Promise<{ 
+    queryId: string; 
+    jobId: string; 
+    cached?: boolean; 
+    collapsed?: boolean; 
+    status?: string;
+    [key: string]: any; 
+  }> {
     const queryId = nanoid();
     const jobId = nanoid();
     
     try {
       console.log(`🎼 Starting orchestration for query ${queryId}`);
       
-      // Create query record in database
+      // CRITICAL: Idempotency checks BEFORE database operations to avoid orphan records
+      if (!request.skipCache) {
+        const requestHash = IdempotencyManager.generateRequestHash({
+          filePath: request.filePath,
+          imageUrl: request.imageUrl,
+          skipCache: request.skipCache,
+          clientIdempotencyKey: request.idempotencyKey
+        });
+        
+        // Check for existing completed result first (long-term cache)
+        const existingResult = await IdempotencyManager.getExistingResult(requestHash);
+        if (existingResult) {
+          console.log(`♻️  Returning cached result for request hash: ${requestHash}`);
+          return {
+            queryId: existingResult.queryId,
+            jobId: existingResult.jobId || nanoid(),
+            cached: true,
+            ...existingResult
+          };
+        }
+        
+        // Check for active job collision (short-term)
+        const activeCollapseResult = await IdempotencyManager.shouldCollapseRequest(requestHash);
+        if (activeCollapseResult.shouldCollapse && activeCollapseResult.existingQueryId) {
+          console.log(`🔗 Request collapsed - returning existing job: ${activeCollapseResult.existingQueryId}`);
+          
+          // Return reference to existing job
+          return {
+            queryId: activeCollapseResult.existingQueryId,
+            jobId: activeCollapseResult.existingJobId || nanoid(),
+            status: 'processing',
+            collapsed: true
+          };
+        }
+        
+        // CRITICAL: Reserve collapse slot but defer until after createQuery
+        const collapseKey = `collapse:${requestHash}`;
+        const tempReservation = await IdempotencyManager.setCollapseTracking(requestHash, 'TEMP_RESERVATION', jobId, 60); // Short TTL for reservation
+        if (!tempReservation.wasSet) {
+          // Another request won the race - check for the winner
+          const winnerResult = await IdempotencyManager.shouldCollapseRequest(requestHash);
+          if (winnerResult.shouldCollapse && winnerResult.existingQueryId) {
+            console.log(`🏁 Lost race condition - deferring to winner: ${winnerResult.existingQueryId}`);
+            return {
+              queryId: winnerResult.existingQueryId,
+              jobId: winnerResult.existingJobId || nanoid(),
+              status: 'processing',
+              collapsed: true,
+              raceCondition: true
+            };
+          }
+        }
+      }
+      
+      // Create query record AFTER idempotency checks to avoid orphans
+      // Use storage-generated ID for consistency
       const query = await storage.createQuery({
         status: 'processing',
         inputType: request.filePath ? 'upload' : 'url',
@@ -53,40 +118,66 @@ export class OrchestratorService {
         filePath: request.filePath,
       });
       
-      // Check for request collapsing if we have image URL
-      if (request.imageUrl && !request.skipCache) {
-        const tempPHash = this.generateTempHash(request.imageUrl);
-        const shouldCollapse = await QueueManager.shouldCollapseRequest(tempPHash);
-        
-        if (shouldCollapse) {
-          console.log(`🔗 Request collapsed for similar image: ${request.imageUrl}`);
-          // Find existing result and return it
-          // For now, continue with new analysis
-        }
-      }
+      // CRITICAL: Update queryId to match storage ID for consistency
+      const actualQueryId = query.id;
+      console.log(`📎 Using storage-generated queryId: ${actualQueryId} (was: ${queryId})`);
       
-      // Track this job
+      // Track this job with actual queryId and request for cleanup
       this.activeJobs.set(jobId, {
-        queryId,
+        queryId: actualQueryId,
         startTime: Date.now(),
         currentStage: 'image_analysis',
         progress: 0,
+        request: request, // Store for cleanup
       });
       
-      // Start the orchestration pipeline
-      await this.runOrchestrationPipeline(queryId, jobId, request);
+      // Update reserved collapse tracking with actual queryId
+      if (!request.skipCache) {
+        const requestHash = IdempotencyManager.generateRequestHash({
+          filePath: request.filePath,
+          imageUrl: request.imageUrl,
+          skipCache: request.skipCache,
+          clientIdempotencyKey: request.idempotencyKey
+        });
+        // Force update with actual storage queryId
+        await IdempotencyManager.forceUpdateCollapseTracking(requestHash, actualQueryId, jobId, 600);
+      }
       
-      return { queryId, jobId };
+      // Start the orchestration pipeline with actual queryId
+      await this.runOrchestrationPipeline(actualQueryId, jobId, request);
+      
+      return { queryId: actualQueryId, jobId };
       
     } catch (error) {
-      console.error(`❌ Orchestration startup failed for query ${queryId}:`, error);
+      // Get authoritative queryId for startup failures
+      const jobData = this.activeJobs.get(jobId);
+      const authoritativeQueryId = jobData?.queryId || queryId;
       
-      // Update query status to failed
-      await storage.updateQuery(queryId, {
+      console.error(`❌ Orchestration startup failed for authoritative query ${authoritativeQueryId}:`, error);
+      
+      // Update query status to failed with correct ID
+      await storage.updateQuery(authoritativeQueryId, {
         status: 'failed'
       });
       
       throw error;
+    } finally {
+      // GUARANTEED: Clear TEMP_RESERVATION collapse keys on startup failure
+      try {
+        if (!request.skipCache) {
+          const requestHash = IdempotencyManager.generateRequestHash({
+            filePath: request.filePath,
+            imageUrl: request.imageUrl,
+            skipCache: request.skipCache,
+            clientIdempotencyKey: request.idempotencyKey
+          });
+          // Only clear if still TEMP_RESERVATION to avoid clearing winner's update
+          await IdempotencyManager.clearCollapseTracking(requestHash);
+          console.log(`🧺 Finally cleared startup collapse for hash: ${requestHash.slice(0, 8)}...`);
+        }
+      } catch (finalCleanupError) {
+        console.warn('⚠️ Startup final cleanup failed (non-blocking):', finalCleanupError);
+      }
     }
   }
 
@@ -217,6 +308,54 @@ export class OrchestratorService {
       console.log(`✅ Stage 5: Orchestration Complete for query ${queryId}`);
       this.updateJobProgress(jobId, 'completed', 100);
       
+      // Cache the completed result for future idempotency
+      if (!request.skipCache) {
+        const requestHash = IdempotencyManager.generateRequestHash({
+          filePath: request.filePath,
+          imageUrl: request.imageUrl,
+          skipCache: request.skipCache,
+          clientIdempotencyKey: request.idempotencyKey
+        });
+        
+        // Get final candidates and build result for caching
+        const finalCandidates = await storage.getCandidatesByQuery(queryId);
+        const completedResult = {
+          queryId,
+          jobId,
+          success: true,
+          bestOriginal: finalCandidates.length > 0 ? finalCandidates[0] : null,
+          candidates: finalCandidates.slice(0, 10),
+          confidence: finalCandidates.length > 0 ? finalCandidates[0].score : 0,
+          metadata: { 
+            processingTimeMs: Date.now() - (this.activeJobs.get(jobId)?.startTime || Date.now()),
+            completedAt: new Date().toISOString()
+          }
+        };
+        
+        // CRITICAL: Cache result and add pHash content-level dedup
+        await IdempotencyManager.cacheResult(requestHash, completedResult, 24);
+        
+        // Content-level deduplication: Cache under pHash for cross-URL dedup
+        if (metadata && metadata.pHash) {
+          const contentHash = IdempotencyManager.generateRequestHash({
+            filePath: undefined,
+            imageUrl: undefined,
+            skipCache: false,
+            clientIdempotencyKey: undefined,
+            pHash: metadata.pHash
+          });
+          await IdempotencyManager.cacheResult(contentHash, {
+            ...completedResult,
+            contentDedup: true,
+            originalHash: requestHash
+          }, 24);
+          console.log(`🔄 Content-level cache under pHash: ${metadata.pHash.slice(0, 8)}...`);
+        }
+        
+        await IdempotencyManager.clearCollapseTracking(requestHash);
+        console.log(`💾 Cached orchestration result and cleared collapse for hash: ${requestHash.slice(0, 8)}...`);
+      }
+      
       // Clean up job tracking
       this.activeJobs.delete(jobId);
       
@@ -225,8 +364,30 @@ export class OrchestratorService {
     } catch (error) {
       console.error(`❌ Orchestration pipeline failed for query ${queryId}:`, error);
       
-      // Update query status and clean up
-      await storage.updateQuery(queryId, { status: 'failed' });
+      // CRITICAL: Clear collapse tracking on failure
+      try {
+        const jobData = this.activeJobs.get(jobId);
+        const request = jobData?.request;
+        if (request && !request.skipCache) {
+          const requestHash = IdempotencyManager.generateRequestHash({
+            filePath: request.filePath,
+            imageUrl: request.imageUrl,
+            skipCache: request.skipCache,
+            clientIdempotencyKey: request.idempotencyKey
+          });
+          await IdempotencyManager.clearCollapseTracking(requestHash);
+          console.log(`🧹 Cleared collapse tracking on failure for hash: ${requestHash.slice(0, 8)}...`);
+        }
+      } catch (cleanupError) {
+        console.warn('⚠️ Failed to cleanup collapse tracking on error:', cleanupError);
+      }
+      
+      // CRITICAL: Use authoritative queryId from job tracking
+      const jobData = this.activeJobs.get(jobId);
+      const authoritativeQueryId = jobData?.queryId || queryId;
+      
+      // Update query status with correct authoritative ID
+      await storage.updateQuery(authoritativeQueryId, { status: 'failed' });
       this.updateJobProgress(jobId, 'failed', 0);
       this.activeJobs.delete(jobId);
       

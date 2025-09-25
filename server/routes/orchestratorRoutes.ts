@@ -45,18 +45,49 @@ export function registerOrchestratorRoutes(app: Express): void {
         }
       }
 
-      // Start orchestrated analysis
+      // Extract idempotency key from headers for deduplication
+      const idempotencyKey = req.headers['idempotency-key'] as string || 
+                            req.headers['x-request-id'] as string ||
+                            req.headers['x-idempotency-key'] as string;
+
+      // Start orchestrated analysis with idempotency support
       const result = await orchestratorService.orchestrateImageAnalysis({
         imageUrl,
         priority: 1,
+        idempotencyKey: idempotencyKey ? String(idempotencyKey).slice(0, 64) : undefined, // Consistent with hash input
       });
 
-      res.json({
-        success: true,
-        queryId: result.queryId,
-        jobId: result.jobId,
-        message: 'Phân tích được bắt đầu. Sử dụng /api/v2/status/{jobId} để theo dõi tiến độ.',
-      });
+      // Enhanced API semantics with proper status codes for idempotency
+      if (result.cached) {
+        // 200 OK for cached results - immediate response
+        return res.status(200).json({
+          success: true,
+          queryId: result.queryId,
+          jobId: result.jobId,
+          cached: true,
+          message: 'Kết quả từ cache. Phân tích đã hoàn thành trước đó.',
+          ...result // Include cached result data
+        });
+      } else if (result.collapsed || result.status === 'processing') {
+        // 202 Accepted for collapsed/existing jobs - processing
+        return res.status(202).json({
+          success: true,
+          queryId: result.queryId,
+          jobId: result.jobId,
+          collapsed: true,
+          status: 'processing',
+          message: 'Yêu cầu tương tự đang xử lý. Sử dụng /api/v2/status/' + result.jobId + ' để theo dõi.',
+        });
+      } else {
+        // 202 Accepted for new jobs - started processing
+        return res.status(202).json({
+          success: true,
+          queryId: result.queryId,
+          jobId: result.jobId,
+          status: 'started',
+          message: 'Phân tích được bắt đầu. Sử dụng /api/v2/status/' + result.jobId + ' để theo dõi tiến độ.',
+        });
+      }
 
     } catch (error) {
       console.error('V2 Analyze error:', error);
