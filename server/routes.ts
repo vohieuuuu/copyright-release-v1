@@ -66,9 +66,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   }));
 
   // Main image check endpoint  
-  app.post('/api/check', async (req, res) => {
-    try {
-      const validatedData = checkImageSchema.parse(req.body);
+  app.post('/api/check', asyncHandler(async (req, res) => {
+    const validatedData = checkImageSchema.parse(req.body);
       const startTime = Date.now();
 
       // Create query record
@@ -84,6 +83,30 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // Analyze image based on input type
       if (validatedData.imageUrl) {
+        // Security checks - SSRF protection (same as orchestrator)
+        try {
+          const parsedUrl = new URL(validatedData.imageUrl);
+          if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+            throw new AppError(ErrorCode.UNSAFE_PROTOCOL);
+          }
+          
+          const hostname = parsedUrl.hostname.toLowerCase();
+          if (hostname === 'localhost' || 
+              hostname.startsWith('127.') ||
+              hostname.startsWith('10.') ||
+              hostname.startsWith('192.168.') ||
+              hostname.match(/^172\.(1[6-9]|2[0-9]|3[01])\./) ||
+              hostname.startsWith('169.254.') ||
+              hostname === '::1' ||
+              hostname.startsWith('fc00:') ||
+              hostname.startsWith('fe80:')) {
+            throw new AppError(ErrorCode.PRIVATE_NETWORK_ACCESS);
+          }
+        } catch (urlError) {
+          if (urlError instanceof AppError) throw urlError;
+          throw new AppError(ErrorCode.INVALID_URL);
+        }
+        
         const result = await imageAnalysis.analyzeImageFromUrl(validatedData.imageUrl);
         imageMetadata = result.metadata;
         imageBuffer = result.buffer;
@@ -101,7 +124,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
         }, 60000); // Delete after 1 minute
       } else {
-        return res.status(400).json({ error: 'Vui lòng cung cấp URL hình ảnh hoặc upload file' });
+        throw new AppError(ErrorCode.MISSING_REQUIRED_FIELD, 'Vui lòng cung cấp URL hình ảnh hoặc upload file');
       }
 
       // Update query with image metadata
@@ -232,56 +255,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         processingMs: processingTime
       };
 
-      res.json(response);
-    } catch (error) {
-      console.error('Check image error:', error);
-      
-      if (error instanceof Error) {
-        if (error.message.includes('quota') || error.message.includes('API key')) {
-          return res.status(429).json({ 
-            error: 'Đã vượt quota hoặc API key không hợp lệ. Vui lòng thử lại sau.' 
-          });
-        }
-        if (error.message.includes('timeout')) {
-          return res.status(408).json({ 
-            error: 'Hết thời gian chờ. Vui lòng thử lại với hình ảnh nhỏ hơn.' 
-          });
-        }
-        if (error.message.includes('HTTP 404')) {
-          return res.status(400).json({ 
-            error: 'Không thể tải hình ảnh từ URL này. Vui lòng kiểm tra lại URL.' 
-          });
-        }
-        if (error.message.includes('Invalid content type')) {
-          return res.status(400).json({ 
-            error: 'URL không phải là hình ảnh hợp lệ. Vui lòng sử dụng URL hình ảnh trực tiếp.' 
-          });
-        }
-        if (error.message.includes('Failed to analyze image from URL')) {
-          return res.status(400).json({ 
-            error: 'Không thể phân tích hình ảnh từ URL này. Vui lòng thử URL khác.' 
-          });
-        }
-        if (error.message.includes('Invalid protocol')) {
-          return res.status(400).json({ 
-            error: 'URL không hợp lệ. Chỉ hỗ trợ HTTP và HTTPS.' 
-          });
-        }
-        if (error.message.includes('Access to private networks')) {
-          return res.status(400).json({ 
-            error: 'Không thể truy cập mạng nội bộ.' 
-          });
-        }
-        if (error.message.includes('Image too large')) {
-          return res.status(400).json({ 
-            error: 'Hình ảnh quá lớn. Kích thước tối đa là 10MB.' 
-          });
-        }
-      }
-      
-      res.status(500).json({ error: 'Lỗi hệ thống. Vui lòng thử lại sau.' });
-    }
-  });
+      sendSuccess(res, response);
+  }));
 
   // Get query results endpoint
   app.get('/api/query/:id', asyncHandler(async (req, res) => {
