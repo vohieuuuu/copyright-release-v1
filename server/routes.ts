@@ -2,7 +2,7 @@ import type { Express } from "express";
 import { createServer, type Server } from "http";
 import multer from 'multer';
 import { storage } from "./storage";
-import { checkImageSchema, type CheckImageRequest } from "@shared/schema";
+import { checkImageSchema, type CheckImageRequest, ErrorCode } from "@shared/schema";
 import { ImageAnalysisService } from './services/imageAnalysis';
 import { ReverseImageSearchService } from './services/reverseImageSearch';
 import { MetadataCollectorService } from './services/metadataCollector';
@@ -11,6 +11,7 @@ import { readFile, unlink } from 'fs/promises';
 import path from 'path';
 import { registerOrchestratorRoutes } from './routes/orchestratorRoutes';
 import { workerManager } from './workers/workerManager';
+import { asyncHandler, sendSuccess, createNotFoundError, createTimeoutError, AppError } from './middleware/errorHandler';
 
 // Configure multer for file uploads
 const upload = multer({
@@ -40,46 +41,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Upload image endpoint
-  app.post('/api/upload', upload.single('image'), async (req, res) => {
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: 'Vui lòng chọn file hình ảnh' });
-      }
-
-      const uploadId = req.file.filename;
-      const filePath = req.file.path;
-
-      // Analyze the uploaded image
-      const metadata = await imageAnalysis.analyzeImage(filePath);
-
-      res.json({
-        uploadId,
-        metadata: {
-          width: metadata.width,
-          height: metadata.height,
-          format: metadata.format,
-          fileSize: metadata.fileSize,
-          pHash: metadata.pHash,
-          exifData: metadata.exifData
-        }
-      });
-    } catch (error) {
-      console.error('Upload error:', error);
-      
-      if (error instanceof Error) {
-        if (error.message.includes('File too large')) {
-          return res.status(400).json({ error: 'File quá lớn. Kích thước tối đa là 10MB.' });
-        }
-        if (error.message.includes('Chỉ hỗ trợ định dạng')) {
-          return res.status(400).json({ error: error.message });
-        }
-      }
-      
-      res.status(500).json({ error: 'Lỗi xử lý file. Vui lòng thử lại.' });
+  app.post('/api/upload', upload.single('image'), asyncHandler(async (req, res) => {
+    if (!req.file) {
+      throw new AppError(ErrorCode.MISSING_REQUIRED_FIELD, 'Vui lòng chọn file hình ảnh');
     }
-  });
 
-  // Main image check endpoint
+    const uploadId = req.file.filename;
+    const filePath = req.file.path;
+
+    // Analyze the uploaded image
+    const metadata = await imageAnalysis.analyzeImage(filePath);
+
+    sendSuccess(res, {
+      uploadId,
+      metadata: {
+        width: metadata.width,
+        height: metadata.height,
+        format: metadata.format,
+        fileSize: metadata.fileSize,
+        pHash: metadata.pHash,
+        exifData: metadata.exifData
+      }
+    });
+  }));
+
+  // Main image check endpoint  
   app.post('/api/check', async (req, res) => {
     try {
       const validatedData = checkImageSchema.parse(req.body);
@@ -298,34 +284,28 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Get query results endpoint
-  app.get('/api/query/:id', async (req, res) => {
-    try {
-      const query = await storage.getQuery(req.params.id);
-      if (!query) {
-        return res.status(404).json({ error: 'Query not found' });
-      }
-
-      const candidates = await storage.getCandidatesByQuery(query.id);
-      
-      res.json({
-        query,
-        candidates
-      });
-    } catch (error) {
-      console.error('Get query error:', error);
-      res.status(500).json({ error: 'Failed to retrieve query results' });
+  app.get('/api/query/:id', asyncHandler(async (req, res) => {
+    const query = await storage.getQuery(req.params.id);
+    if (!query) {
+      throw createNotFoundError('query');
     }
-  });
+
+    const candidates = await storage.getCandidatesByQuery(query.id);
+    
+    sendSuccess(res, {
+      query,
+      candidates
+    });
+  }));
 
   // Export results endpoint
-  app.get('/api/query/:id/export', async (req, res) => {
-    try {
-      const format = req.query.format as string || 'json';
-      const query = await storage.getQuery(req.params.id);
-      
-      if (!query) {
-        return res.status(404).json({ error: 'Query not found' });
-      }
+  app.get('/api/query/:id/export', asyncHandler(async (req, res) => {
+    const format = req.query.format as string || 'json';
+    const query = await storage.getQuery(req.params.id);
+    
+    if (!query) {
+      throw createNotFoundError('query');
+    }
 
       const candidates = await storage.getCandidatesByQuery(query.id);
       
@@ -359,13 +339,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
           break;
         
         default:
-          return res.status(400).json({ error: 'Unsupported export format. Use json or csv.' });
+          throw new AppError(ErrorCode.UNSUPPORTED_EXPORT_FORMAT);
       }
-    } catch (error) {
-      console.error('Export error:', error);
-      res.status(500).json({ error: 'Failed to export results' });
-    }
-  });
+  }));
 
   // Recent queries endpoint
   app.get('/api/queries/recent', async (req, res) => {

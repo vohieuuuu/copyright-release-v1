@@ -2,20 +2,21 @@ import type { Express } from "express";
 import { orchestratorService } from '../orchestrator/orchestratorService';
 import { workerManager } from '../workers/workerManager';
 import { QueueManager } from '../queue/jobQueue';
-import { checkImageSchema } from "@shared/schema";
+import { checkImageSchema, ErrorCode } from "@shared/schema";
 import { healthService, HealthService } from '../health/healthService';
+import { asyncHandler, sendSuccess, createValidationError, createNotFoundError, AppError } from '../middleware/errorHandler';
 
 export function registerOrchestratorRoutes(app: Express): void {
   
   // New orchestrated image analysis endpoint
-  app.post('/api/v2/analyze', async (req, res) => {
-    try {
+  app.post('/api/v2/analyze', asyncHandler(async (req, res) => {
       const validation = checkImageSchema.safeParse(req.body);
       if (!validation.success) {
-        return res.status(400).json({ 
-          error: 'Vui lòng cung cấp URL hình ảnh hoặc upload file',
-          details: validation.error.issues 
-        });
+        throw createValidationError('Vui lòng cung cấp URL hình ảnh hoặc upload file', 
+          validation.error.issues.map(issue => ({
+            field: issue.path.join('.'),
+            constraint: issue.message
+          })));
       }
 
       const { imageUrl } = validation.data;
@@ -25,7 +26,7 @@ export function registerOrchestratorRoutes(app: Express): void {
         try {
           const parsedUrl = new URL(imageUrl);
           if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-            return res.status(400).json({ error: 'URL không hợp lệ. Chỉ hỗ trợ HTTP và HTTPS.' });
+            throw new AppError(ErrorCode.UNSAFE_PROTOCOL);
           }
           
           const hostname = parsedUrl.hostname.toLowerCase();
@@ -38,10 +39,11 @@ export function registerOrchestratorRoutes(app: Express): void {
               hostname === '::1' ||
               hostname.startsWith('fc00:') ||
               hostname.startsWith('fe80:')) {
-            return res.status(400).json({ error: 'Không thể truy cập mạng nội bộ.' });
+            throw new AppError(ErrorCode.PRIVATE_NETWORK_ACCESS);
           }
         } catch (urlError) {
-          return res.status(400).json({ error: 'URL không hợp lệ.' });
+          if (urlError instanceof AppError) throw urlError;
+          throw new AppError(ErrorCode.INVALID_URL);
         }
       }
 
@@ -89,54 +91,25 @@ export function registerOrchestratorRoutes(app: Express): void {
         });
       }
 
-    } catch (error) {
-      console.error('V2 Analyze error:', error);
-      
-      if (error instanceof Error) {
-        if (error.message.includes('Invalid protocol')) {
-          return res.status(400).json({ error: 'URL không hợp lệ. Chỉ hỗ trợ HTTP và HTTPS.' });
-        }
-        if (error.message.includes('Access to private networks')) {
-          return res.status(400).json({ error: 'Không thể truy cập mạng nội bộ.' });
-        }
-        if (error.message.includes('timeout')) {
-          return res.status(408).json({ error: 'Quá thời gian chờ khi phân tích hình ảnh.' });
-        }
-        if (error.message.includes('Image too large')) {
-          return res.status(400).json({ error: 'Hình ảnh quá lớn. Kích thước tối đa là 10MB.' });
-        }
-      }
-      
-      res.status(500).json({ error: 'Có lỗi xảy ra khi phân tích hình ảnh.' });
-    }
-  });
+  }));
 
   // Job status endpoint
-  app.get('/api/v2/status/:jobId', async (req, res) => {
-    try {
-      const { jobId } = req.params;
-      
-      const status = await orchestratorService.getJobStatus(jobId);
-      if (!status) {
-        return res.status(404).json({ error: 'Không tìm thấy job này.' });
-      }
-
-      res.json({
-        success: true,
-        ...status,
-      });
-
-    } catch (error) {
-      console.error('Status check error:', error);
-      res.status(500).json({ error: 'Có lỗi khi kiểm tra trạng thái.' });
+  app.get('/api/v2/status/:jobId', asyncHandler(async (req, res) => {
+    const { jobId } = req.params;
+    
+    const status = await orchestratorService.getJobStatus(jobId);
+    if (!status) {
+      throw createNotFoundError('job');
     }
-  });
+
+    sendSuccess(res, status);
+  }));
 
   // Upload with orchestrator
-  app.post('/api/v2/upload', async (req, res) => {
+  app.post('/api/v2/upload', asyncHandler(async (req, res) => {
     // This will be implemented when we add file upload to orchestrator
-    res.status(501).json({ error: 'Upload v2 chưa được triển khai.' });
-  });
+    throw new AppError(ErrorCode.UNSUPPORTED_EXPORT_FORMAT, 'Upload v2 chưa được triển khai.');
+  }));
 
   // Kubernetes-style health probes with proper semantics
   
@@ -205,60 +178,33 @@ export function registerOrchestratorRoutes(app: Express): void {
   });
 
   // Queue statistics
-  app.get('/api/v2/stats', async (req, res) => {
-    try {
-      const [systemStats, workerStats] = await Promise.all([
-        orchestratorService.getSystemStats(),
-        workerManager.getWorkerStats(),
-      ]);
+  app.get('/api/v2/stats', asyncHandler(async (req, res) => {
+    const [systemStats, workerStats] = await Promise.all([
+      orchestratorService.getSystemStats(),
+      workerManager.getWorkerStats(),
+    ]);
 
-      res.json({
-        success: true,
-        timestamp: new Date().toISOString(),
-        system: systemStats,
-        workers: workerStats,
-      });
-
-    } catch (error) {
-      console.error('Stats error:', error);
-      res.status(500).json({ error: 'Có lỗi khi lấy thống kê hệ thống.' });
-    }
-  });
+    sendSuccess(res, {
+      system: systemStats,
+      workers: workerStats,
+    });
+  }));
 
   // Admin endpoints (basic implementation)
-  app.get('/api/v2/admin/queues', async (req, res) => {
-    try {
-      const queueStats = await QueueManager.getQueueStats();
-      res.json({
-        success: true,
-        ...queueStats,
-      });
-
-    } catch (error) {
-      console.error('Queue stats error:', error);
-      res.status(500).json({ error: 'Có lỗi khi lấy thống kê queue.' });
-    }
-  });
+  app.get('/api/v2/admin/queues', asyncHandler(async (req, res) => {
+    const queueStats = await QueueManager.getQueueStats();
+    sendSuccess(res, queueStats);
+  }));
 
   // Cleanup endpoint
-  app.post('/api/v2/admin/cleanup', async (req, res) => {
-    try {
-      await Promise.all([
-        QueueManager.cleanupQueues(),
-        orchestratorService.cleanup(),
-      ]);
+  app.post('/api/v2/admin/cleanup', asyncHandler(async (req, res) => {
+    await Promise.all([
+      QueueManager.cleanupQueues(),
+      orchestratorService.cleanup(),
+    ]);
 
-      res.json({
-        success: true,
-        message: 'Cleanup completed successfully',
-        timestamp: new Date().toISOString(),
-      });
-
-    } catch (error) {
-      console.error('Cleanup error:', error);
-      res.status(500).json({ error: 'Có lỗi khi thực hiện cleanup.' });
-    }
-  });
+    sendSuccess(res, null, 'Cleanup completed successfully');
+  }));
 
   console.log('✅ Orchestrator routes registered');
 }
