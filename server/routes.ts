@@ -9,6 +9,8 @@ import { MetadataCollectorService } from './services/metadataCollector';
 import { ScoringEngine } from './services/scoringEngine';
 import { readFile, unlink } from 'fs/promises';
 import path from 'path';
+import { registerOrchestratorRoutes } from './routes/orchestratorRoutes';
+import { workerManager } from './workers/workerManager';
 
 // Configure multer for file uploads
 const upload = multer({
@@ -376,6 +378,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(500).json({ error: 'Failed to retrieve recent queries' });
     }
   });
+
+  // Register orchestrator v2 routes
+  registerOrchestratorRoutes(app);
+  
+  // Initialize orchestrator system
+  console.log('✅ Orchestrator routes registered');
+  
+  // TODO: Enable workers when Redis is properly configured
+  // Currently disabled to prevent Redis connection spam
+  console.log('⚠️  Workers disabled temporarily - orchestrator running in sync mode');
+  console.log('🎼 Orchestrator system started successfully (sync mode)');
 
   const httpServer = createServer(app);
   return httpServer;

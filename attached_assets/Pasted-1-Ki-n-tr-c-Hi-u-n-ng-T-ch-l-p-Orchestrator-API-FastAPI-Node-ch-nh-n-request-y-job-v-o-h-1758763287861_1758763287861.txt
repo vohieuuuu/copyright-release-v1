@@ -1,0 +1,157 @@
+1) Kiến trúc & Hiệu năng
+
+Tách lớp Orchestrator: API (FastAPI/Node) chỉ nhận request → đẩy job vào hàng đợi (Celery/BullMQ). Worker chạy song song từng “provider” (Vision/Bing/TinEye/Wayback/RSS/Headless).
+
+Async toàn tuyến: HTTP ra ngoài phải dùng aiohttp/undici; hạ timeout 4–6s/provider + retry có jitter + circuit breaker.
+
+Cache nhiều lớp
+
+L1 (process): memo theo (pHash, size) trong vòng 1–5 phút.
+
+L2 (Redis): kết quả provider dạng result:{provider}:{img_phash} TTL 7–30 ngày.
+
+L3 (DB): cache dài hạn (normalized candidates + dates + evidence) có version schema.
+
+Batching & request collapsing: cùng một pHash trong cửa sổ 30s → gộp 1 lần gọi provider.
+
+Rate limiting linh động: leaky-bucket theo provider key để không vỡ quota.
+
+Headless render có chọn lọc: chỉ khi trang không có meta date ở HTML tĩnh mới bật Playwright (tránh tốn CPU).
+
+2) Tối ưu “matching” ảnh (độ bao phủ & chống nhiễu)
+
+Perceptual hash + LSH: lưu pHash vào bảng riêng + chỉ mục LSH (near-duplication tìm theo Hamming <= 8–10).
+
+Thêm “ngữ nghĩa” bằng embedding: trích CLIP embedding (open-source) → lưu FAISS/pgvector để tìm ảnh chỉnh sửa mạnh (crop/rotate/filters).
+
+Kiểm tra độ phân giải/EXIF: ưu tiên phiên bản có W×H lớn; nếu EXIF tồn tại và hợp lý, tăng trọng số.
+
+3) Tối ưu “tìm nguồn & ngày”
+
+Phát hiện Schema.org: parse Article, ImageObject: datePublished, dateCreated, contentUrl, license.
+
+RSS/Atom discovery tự động: từ <link rel="alternate" type="application/rss+xml">; fallback: site.com/feed.
+
+Wayback song song cả PAGE & IMAGE URL: chọn earliest snapshot hợp lý; nếu snapshot “redirect/cdn”, bù thêm 24–48h khi so sánh.
+
+HTTP header hygiene: so chéo Last-Modified với published_time; loại trừ giá trị không đáng tin (vd: 1970/Thuộc CDN).
+
+Timezone & định dạng ngày: normalize về UTC; rõ ràng offset khi xuất “local” (Asia/Bangkok). Dùng thư viện parse date đa ngôn ngữ (regex + dateparser) và chấm điểm độ chắc chắn của parse.
+
+Headless-only rules: chỉ render nếu: (1) site JS-heavy (SPA), (2) không có article:published_time, (3) là ứng viên top-3 domain ưu tiên.
+
+4) Xếp hạng (Ranking) → từ heuristic sang “learning-to-rank”
+
+Feature set mở rộng
+
+DomainType (one-hot), Page Authority proxy (ALX/Tranco rank cache), Has_RSS, Has_Wayback, Has_StockBadge, Has_Watermark, ImgResolution, NumBacklinks (nếu có), FirstSnapshotAge, MetaDatePresent, MetaDateConsistency(EXIF±72h), SocialVerified(qua API).
+
+Model: LightGBM/LTR (LambdaMART) train trên golden set nội bộ (50–200 ca) với nhãn “nguồn gốc đúng” (1) / còn lại (0).
+
+Calibration: Platt/Isotonic để confidence trong [0–1] “có nghĩa”.
+
+5) Bằng chứng & khả năng kiểm toán (auditability)
+
+Snapshot hoá:
+
+Lưu HTML raw (gzip) + SHA-256 + thời điểm crawl.
+
+Lưu headers (page & image).
+
+Lưu Wayback links + timestamp.
+
+Optional: gửi URL tới Archive.org save/ archive.today nếu ToS cho phép, để có “bằng chứng bên thứ 3”.
+
+PDF Report: đóng gói kết quả + dấu thời gian + hash toàn bộ evidence → phục vụ nội bộ pháp chế.
+
+6) Kiểm soát chi phí
+
+Thứ tự provider: Vision → (nếu coverage thấp/hard case) mới bật Bing/TinEye.
+
+Ngưỡng dừng sớm: nếu top-1 đạt score ≥ 0.9 và có ≥2 nguồn ngày đồng thuận → bỏ qua các provider còn lại.
+
+Kích thước ảnh: resize xuống max 1600px cạnh dài để giảm payload khi gọi API.
+
+Free quota trước, paid sau: cấu hình tuyến A/B theo plan.
+
+7) DevEx, Observability & Chất lượng
+
+Metrics chi tiết:
+
+p50/p95 latency toàn tuyến & từng provider, cache hit ratio, % có meta date, % có wayback, % xác định “best original”, % bất đồng ngày.
+
+Structured logging (JSON) + correlation-id per request.
+
+SLO/Alert: error rate > 3%, p95 > 30s, tỉ lệ “no evidence” tăng > 15%/ngày → cảnh báo.
+
+Golden set & regression**: chạy nightly; lưu dashboard trend (precision@3, recall candidates).
+
+Canary: 5% traffic dùng version mới của ranking/heuristics, so kết quả.
+
+8) Bảo mật & Tuân thủ
+
+Secrets: chỉ qua Secret Manager/Vault; không hardcode.
+
+PII: hạn chế lưu ảnh gốc nếu không cần; TTL 7–30 ngày; mã hoá at-rest & in-transit.
+
+Robots/ToS: tôn trọng robots.txt; với trang “disallow”, chỉ dùng dữ liệu từ provider chính thức hoặc Wayback (nếu hợp lệ).
+
+Data Residency: nếu cần (VN/SG), chọn vùng lưu trữ phù hợp.
+
+9) UI/UX để “hiểu được tại sao”
+
+Explainability: hiển thị vì sao chọn URL A (badges: meta, wayback, rss, exif, lm).
+
+Timeline tương tác: trục thời gian tất cả mốc (EXIF, meta, RSS, wayback, lm) + highlight chênh lệch.
+
+Diff ảnh: so sánh kích thước/độ cắt; overlay watermark (OCR phát hiện).
+
+Chế độ “Policy check”: nếu domain ∈ blocklist → cảnh báo đỏ; nếu là stock nhưng không có license id → gợi ý “mua/kiểm chứng”.
+
+10) Lộ trình kỹ thuật (thực tế hoá)
+
+Phase 1 (1–2 tuần)
+
+Orchestrator + async providers + cache Redis.
+
+Vision + Wayback + Meta parser + Date normalization.
+
+Heuristic ranking + UI timeline + JSON/PDF export.
+
+Phase 2
+
+Thêm CLIP/FAISS, Headless selective, RSS discovery, HTTP header parser cứng cáp.
+
+Golden set + metric dashboard + alert.
+
+Phase 3
+
+Hợp nhất Bing/TinEye (tuỳ license), OCR watermark + Logo detection, Learning-to-Rank + confidence calibration.
+
+Policy engine + Archive saver + Batch API/webhook.
+
+11) Cụ thể hoá vài điểm kỹ thuật
+
+Chỉ mục DB
+
+queries(phash) B-Tree;
+
+candidates(query_id, score DESC);
+
+JSONB path index cho dates_json -> 'meta_published'.
+
+Redis keys
+
+img:phash:{hash} -> {exif,size} TTL 12h;
+
+result:{provider}:{hash} TTL 7–30d;
+
+collapse:{hash} (để chống dồn dập) TTL 30s.
+
+Retry & backoff
+
+Retry 1 lần/provider với jitter 200–800ms; abort nếu ≥50% provider timeout (trả partial).
+
+Chống “nổ chi phí”
+
+Hard cap 3 providers / request; over-quota → degrade graceful (thông báo “partial evidence”).

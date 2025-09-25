@@ -21,6 +21,7 @@ export interface IStorage {
   
   // Candidate operations
   createCandidate(candidate: InsertCandidate): Promise<Candidate>;
+  getCandidate(id: string): Promise<Candidate | undefined>;
   getCandidatesByQuery(queryId: string): Promise<Candidate[]>;
   updateCandidate(id: string, updates: Partial<Candidate>): Promise<Candidate>;
   
@@ -87,6 +88,11 @@ export class DatabaseStorage implements IStorage {
       .values(candidate)
       .returning();
     return newCandidate;
+  }
+
+  async getCandidate(id: string): Promise<Candidate | undefined> {
+    const [candidate] = await db.select().from(candidates).where(eq(candidates.id, id));
+    return candidate || undefined;
   }
 
   async getCandidatesByQuery(queryId: string): Promise<Candidate[]> {
