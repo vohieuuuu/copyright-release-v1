@@ -1,15 +1,17 @@
-import { Worker, Job } from 'bullmq';
+import { Job } from 'bullmq';
 import { ImageAnalysisJobData, JobType } from '../queue/jobQueue';
 import { ImageAnalysisService } from '../services/imageAnalysis';
 import { storage } from '../storage';
 import { CacheManager, CacheKeys, CacheTTL } from '../config/redis';
+import { createWorkerOrFallback } from '../config/queueConnection';
 
 const imageAnalysisService = new ImageAnalysisService();
 
-// Worker for image analysis tasks
-const imageAnalysisWorker = new Worker(
-  'image-analysis',
-  async (job: Job<ImageAnalysisJobData>) => {
+// Create worker using unified factory
+async function createImageAnalysisWorker() {
+  const worker = await createWorkerOrFallback(
+    'image-analysis',
+    async (job: Job<ImageAnalysisJobData>) => {
     const { queryId, filePath, imageUrl, pHash } = job.data;
     
     try {
@@ -100,37 +102,47 @@ const imageAnalysisWorker = new Worker(
       
       throw error;
     }
-  },
-  {
-    connection: {
-      host: process.env.REDIS_HOST || 'localhost',
-      port: parseInt(process.env.REDIS_PORT || '6379'),
-      password: process.env.REDIS_PASSWORD || undefined,
-    },
-    concurrency: 2, // Process 2 image analysis jobs concurrently
-    limiter: {
-      max: 10,
-      duration: 1000, // Max 10 jobs per second
-    },
+  });
+  
+  return worker;
+}
+
+// Initialize worker (without top-level await)
+let imageAnalysisWorker: any = null;
+
+// Initialize worker asynchronously
+async function initializeWorker() {
+  try {
+    imageAnalysisWorker = await createImageAnalysisWorker();
+    
+    // Setup worker event handlers safely
+    if (imageAnalysisWorker && typeof imageAnalysisWorker.on === 'function') {
+      imageAnalysisWorker.on('completed', (job: any, result: any) => {
+        console.log(`✅ Image analysis job ${job.id} completed:`, result.success ? 'SUCCESS' : 'FAILED');
+      });
+
+      imageAnalysisWorker.on('failed', (job: any, err: any) => {
+        console.error(`❌ Image analysis job ${job?.id} failed:`, err);
+      });
+
+      imageAnalysisWorker.on('error', (err: any) => {
+        console.error('❌ Image analysis worker error:', err);
+      });
+
+      imageAnalysisWorker.on('ready', () => {
+        console.log('🟢 Image analysis worker ready');
+      });
+    }
+    
+    console.log('✅ Image analysis worker initialized via unified factory');
+  } catch (error) {
+    console.error('❌ Failed to initialize image analysis worker:', error);
   }
-);
+}
 
-// Worker event handlers
-imageAnalysisWorker.on('completed', (job, result) => {
-  console.log(`✅ Image analysis job ${job.id} completed:`, result.success ? 'SUCCESS' : 'FAILED');
-});
+// Auto-initialize
+initializeWorker();
 
-imageAnalysisWorker.on('failed', (job, err) => {
-  console.error(`❌ Image analysis job ${job?.id} failed:`, err);
-});
-
-imageAnalysisWorker.on('error', (err) => {
-  console.error('❌ Image analysis worker error:', err);
-});
-
-imageAnalysisWorker.on('ready', () => {
-  console.log('🟢 Image analysis worker ready');
-});
 
 export { imageAnalysisWorker };
 export default imageAnalysisWorker;

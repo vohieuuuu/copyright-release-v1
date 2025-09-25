@@ -1,51 +1,34 @@
 import Redis from 'ioredis';
 import MockRedis from './mockRedis';
+import { 
+  redisClientFactory, 
+  createMainRedisClient, 
+  createSubscriberRedisClient, 
+  createPublisherRedisClient 
+} from './redisClientFactory';
 
-// Redis connection configuration
-const redisConfig = {
-  host: process.env.REDIS_HOST || 'localhost',
-  port: parseInt(process.env.REDIS_PORT || '6379'),
-  password: process.env.REDIS_PASSWORD || undefined,
-  maxRetriesPerRequest: 3,
-  retryDelayOnFailover: 100,
-  lazyConnect: true,
-  maxmemoryPolicy: 'allkeys-lru',
-  family: 4,
-  keepAlive: 30000,
-  commandTimeout: 5000,
-  db: 0,
-};
-
-// Try to connect to real Redis, fall back to mock if not available
-let useRealRedis = true;
+// Use unified Redis client factory for all Redis connections
 let redisClients: {
   redis?: Redis | MockRedis;
   redisSubscriber?: Redis | MockRedis;
   redisPublisher?: Redis | MockRedis;
 } = {};
 
-async function createRedisClient(): Promise<Redis | MockRedis> {
-  if (process.env.NODE_ENV === 'development' && !process.env.FORCE_REDIS) {
-    try {
-      const testRedis = new Redis(redisConfig);
-      await testRedis.ping();
-      await testRedis.disconnect();
-      console.log('✅ Real Redis detected, using Redis server');
-      return new Redis(redisConfig);
-    } catch (error) {
-      console.log('⚠️  Redis not available, using mock Redis for development');
-      useRealRedis = false;
-      return new MockRedis() as any;
-    }
-  } else {
-    return new Redis(redisConfig);
-  }
-}
-
+// Initialize clients using the unified factory
 async function initializeRedisClients() {
-  redisClients.redis = await createRedisClient();
-  redisClients.redisSubscriber = await createRedisClient();
-  redisClients.redisPublisher = await createRedisClient();
+  try {
+    console.log('🔄 Initializing unified Redis clients...');
+    
+    // Create clients through the factory (with proper error handling)
+    redisClients.redis = await createMainRedisClient();
+    redisClients.redisSubscriber = await createSubscriberRedisClient();
+    redisClients.redisPublisher = await createPublisherRedisClient();
+    
+    console.log('✅ All Redis clients initialized through factory');
+  } catch (error) {
+    console.error('❌ Failed to initialize Redis clients:', error);
+    throw error;
+  }
 }
 
 // Initialize clients asynchronously
@@ -79,33 +62,8 @@ export const redisPublisher = new Proxy({} as Redis | MockRedis, {
   }
 });
 
-// Initialize connection event handlers after clients are ready
-async function setupEventHandlers() {
-  if (redisClients.redis) {
-    redisClients.redis.on('connect', () => {
-      console.log('✅ Redis connected for general operations');
-    });
-
-    redisClients.redis.on('error', (err) => {
-      console.error('❌ Redis connection error:', err);
-    });
-  }
-
-  if (redisClients.redisSubscriber) {
-    redisClients.redisSubscriber.on('connect', () => {
-      console.log('✅ Redis subscriber connected');
-    });
-  }
-
-  if (redisClients.redisPublisher) {
-    redisClients.redisPublisher.on('connect', () => {
-      console.log('✅ Redis publisher connected');
-    });
-  }
-}
-
-// Initialize clients and event handlers
-initializeRedisClients().then(setupEventHandlers).catch(console.error);
+// Export factory access for health checks
+export { redisClientFactory };
 
 // Cache key patterns
 export const CacheKeys = {

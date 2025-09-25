@@ -3,6 +3,7 @@ import { orchestratorService } from '../orchestrator/orchestratorService';
 import { workerManager } from '../workers/workerManager';
 import { QueueManager } from '../queue/jobQueue';
 import { checkImageSchema } from "@shared/schema";
+import { healthService, HealthService } from '../health/healthService';
 
 export function registerOrchestratorRoutes(app: Express): void {
   
@@ -106,24 +107,68 @@ export function registerOrchestratorRoutes(app: Express): void {
     res.status(501).json({ error: 'Upload v2 chưa được triển khai.' });
   });
 
-  // System health and monitoring endpoints
+  // Kubernetes-style health probes with proper semantics
+  
+  // Liveness probe - checks if process is responsive
+  app.get('/api/v2/live', async (req, res) => {
+    try {
+      const health = await healthService.checkLiveness();
+      const statusCode = HealthService.getHttpStatusCode(health);
+      res.status(statusCode).json(health);
+    } catch (error) {
+      console.error('Liveness check error:', error);
+      res.status(500).json({
+        status: 'fail',
+        timestamp: new Date().toISOString(),
+        error: 'Liveness check failed',
+      });
+    }
+  });
+
+  // Readiness probe - checks if service can handle requests
+  app.get('/api/v2/ready', async (req, res) => {
+    try {
+      const health = await healthService.checkReadiness();
+      const statusCode = HealthService.getHttpStatusCode(health);
+      res.status(statusCode).json(health);
+    } catch (error) {
+      console.error('Readiness check error:', error);
+      res.status(503).json({
+        status: 'fail',
+        timestamp: new Date().toISOString(),
+        error: 'Readiness check failed',
+      });
+    }
+  });
+
+  // Startup probe - checks if service has completed initialization
+  app.get('/api/v2/startup', async (req, res) => {
+    try {
+      const health = await healthService.checkStartup();
+      const statusCode = HealthService.getHttpStatusCode(health);
+      res.status(statusCode).json(health);
+    } catch (error) {
+      console.error('Startup check error:', error);
+      res.status(503).json({
+        status: 'fail',
+        timestamp: new Date().toISOString(),
+        error: 'Startup check failed',
+      });
+    }
+  });
+
+  // Legacy health endpoint (backwards compatibility)
   app.get('/api/v2/health', async (req, res) => {
     try {
-      const healthStatus = await workerManager.getHealthStatus();
-      const isHealthy = workerManager.isHealthy();
-      
-      res.status(isHealthy ? 200 : 503).json({
-        status: isHealthy ? 'healthy' : 'degraded',
-        timestamp: new Date().toISOString(),
-        ...healthStatus,
-      });
-
+      const health = await healthService.checkReadiness();
+      const statusCode = HealthService.getHttpStatusCode(health);
+      res.status(statusCode).json(health);
     } catch (error) {
       console.error('Health check error:', error);
       res.status(503).json({
-        status: 'error',
-        error: 'Health check failed',
+        status: 'fail',
         timestamp: new Date().toISOString(),
+        error: 'Health check failed',
       });
     }
   });

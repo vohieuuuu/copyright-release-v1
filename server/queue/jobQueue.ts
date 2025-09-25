@@ -1,8 +1,7 @@
 import { Queue, Worker, Job, QueueEvents } from 'bullmq';
-import { redis, redisSubscriber, redisPublisher } from '../config/redis';
+import { redisClientFactory } from '../config/redisClientFactory';
 import { 
   initializeQueueConnection, 
-  isUsingRealRedis, 
   getQueueConnection, 
   createQueueOrFallback,
   InProcessQueue 
@@ -68,8 +67,8 @@ let useRealRedis = false;
 async function initQueues() {
   try {
     queueConnection = await initializeQueueConnection();
-    useRealRedis = isUsingRealRedis();
-    console.log(`📊 Queue system using ${useRealRedis ? 'Redis' : 'in-process'} backend`);
+    useRealRedis = redisClientFactory.isUsingRealRedis('queue');
+    console.log(`📊 Queue system using ${useRealRedis ? 'Redis' : 'in-process'} backend (via unified factory)`);
   } catch (error) {
     console.error('❌ Failed to initialize queue connection:', error);
     throw error;
@@ -253,15 +252,32 @@ export class QueueManager {
   // Request collapsing - check if job for same pHash exists
   static async shouldCollapseRequest(pHash: string): Promise<boolean> {
     const collapseKey = `collapse:${pHash}`;
-    const exists = await redis.exists(collapseKey);
     
-    if (exists) {
-      return true; // Request should be collapsed
+    // Use factory's main client for collapse checking
+    const mainClient = redisClientFactory.getConnectionStatus('main');
+    if (!mainClient || !mainClient.connected) {
+      return false; // Skip collapsing if Redis not available
     }
     
-    // Set collapse flag for 30 seconds
-    await redis.setex(collapseKey, 30, '1');
-    return false;
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.exists !== 'function') {
+        return false;
+      }
+      
+      const exists = await client.exists(collapseKey);
+      
+      if (exists) {
+        return true; // Request should be collapsed
+      }
+      
+      // Set collapse flag for 30 seconds
+      await client.setex(collapseKey, 30, '1');
+      return false;
+    } catch (error) {
+      console.warn('⚠️ Collapse check failed:', error);
+      return false;
+    }
   }
 
   // Rate limiting for providers
@@ -275,12 +291,28 @@ export class QueueManager {
     const limit = limits[provider as keyof typeof limits] || 10;
     const key = `rate:${provider}:${keyId}`;
     
-    const current = await redis.incr(key);
-    if (current === 1) {
-      await redis.expire(key, 3600); // 1 hour window
+    // Use factory's queue client for rate limiting
+    const queueClientStatus = redisClientFactory.getConnectionStatus('queue');
+    if (!queueClientStatus || !queueClientStatus.connected) {
+      return true; // Allow requests if Redis not available
     }
     
-    return current <= limit;
+    try {
+      const client = getQueueConnection();
+      if (!client || typeof client.incr !== 'function') {
+        return true;
+      }
+      
+      const current = await client.incr(key);
+      if (current === 1) {
+        await client.expire(key, 3600); // 1 hour window
+      }
+      
+      return current <= limit;
+    } catch (error) {
+      console.warn('⚠️ Rate limit check failed:', error);
+      return true;
+    }
   }
 
   // Clean up completed/failed jobs
@@ -300,7 +332,7 @@ export function setupQueueEventHandlers() {
   const queues = [imageAnalysisQueue, providerSearchQueue, metadataQueue, scoringQueue, batchQueue];
   queues.forEach(queue => {
     if (queue && typeof queue.on === 'function') {
-      queue.on('error', (error) => {
+      queue.on('error', (error: Error) => {
         console.error(`Queue ${queue.name} error:`, error);
       });
     }

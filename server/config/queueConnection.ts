@@ -1,5 +1,6 @@
 import Redis from 'ioredis';
 import MockRedis from './mockRedis';
+import { redisClientFactory, createQueueRedisClient } from './redisClientFactory';
 
 // Queue connection configuration that works with both real and mock Redis
 export interface QueueConnectionConfig {
@@ -20,41 +21,33 @@ export async function initializeQueueConnection(): Promise<Redis | MockRedis> {
     return queueConnection;
   }
 
-  const redisConfig: QueueConnectionConfig = {
-    host: process.env.REDIS_HOST || 'localhost',
-    port: parseInt(process.env.REDIS_PORT || '6379'),
-    password: process.env.REDIS_PASSWORD || undefined,
-    maxRetriesPerRequest: 3,
-    family: 4,
-    lazyConnect: true,
-  };
-
-  // Try real Redis first in production, or if FORCE_REDIS is set
-  if (process.env.NODE_ENV === 'production' || process.env.FORCE_REDIS) {
-    try {
-      console.log('🔄 Attempting to connect to Redis...');
-      const redis = new Redis(redisConfig);
-      await redis.ping();
-      console.log('✅ Real Redis connected for job queues');
-      queueConnection = redis;
-      useRedis = true;
-      isInitialized = true;
-      return queueConnection;
-    } catch (error) {
-      console.error('❌ Failed to connect to Redis:', (error as Error).message);
-      if (process.env.NODE_ENV === 'production') {
-        throw new Error('Redis is required in production');
-      }
+  try {
+    console.log('🔄 Initializing queue connection through RedisClientFactory...');
+    
+    // Use the unified factory instead of duplicate Redis logic
+    queueConnection = await createQueueRedisClient();
+    useRedis = redisClientFactory.isUsingRealRedis('queue');
+    isInitialized = true;
+    
+    console.log(`✅ Queue connection established (useRedis: ${useRedis})`);
+    return queueConnection;
+    
+  } catch (error) {
+    console.error('❌ Failed to initialize queue connection:', (error as Error).message);
+    
+    // Fallback for production safety
+    if (process.env.NODE_ENV === 'production' && !process.env.ALLOW_MOCK_IN_PROD) {
+      throw new Error('Queue connection failed in production');
     }
+    
+    // Last resort fallback for development
+    console.log('🚨 Last resort: using mock Redis for queues');
+    queueConnection = new MockRedis() as any;
+    useRedis = false;
+    isInitialized = true;
+    
+    return queueConnection;
   }
-
-  // Fall back to mock Redis in development
-  console.log('⚠️  Using mock Redis for job queues (development mode)');
-  queueConnection = new MockRedis() as any;
-  useRedis = false;
-  isInitialized = true;
-  
-  return queueConnection;
 }
 
 export function getQueueConnection(): Redis | MockRedis {

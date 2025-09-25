@@ -1,0 +1,160 @@
+1) Health & Readiness Semantics
+
+Hiện trạng: /api/v2/health = degraded khi thiếu Redis → đúng với thực tế, nhưng nên phân tách rõ 3 probe:
+
+/live (liveness): luôn “ok” trừ khi process treo.
+
+/ready (readiness): FAIL nếu dependency bắt buộc cho PROD (Redis/Queue) không sẵn sàng. Nếu “mock cho dev”, /ready vẫn FAIL trong prod.
+
+/startup (optional): pass sau khi warm-up xong.
+
+Action:
+
+Thêm dependency_matrix trong payload: {redis:{state:'down', required:true, mock:true}}
+
+Gắn HTTP code theo severity: 200 (ok), 206 (degraded but serving), 503 (not ready).
+
+Định nghĩa SLO health budget: nếu degraded > X%/ngày → cảnh báo.
+
+2) Redis & Fallback Guardrails
+
+Hiện trạng: có duplication init & ioredis errors log spam.
+
+Action:
+
+RedisClientFactory: one-stop tạo client + backoff + telemetry.
+
+ALLOW_MOCK_IN_PROD=false cứng. Nếu env này false mà Redis down → /ready=503, không fallback âm thầm.
+
+Connection policy: exponential backoff (jitter), cap 30s; log connect->ready events.
+
+Key-prefix & namespace: orc:v2: để future-proof schema.
+
+3) Queue & Backpressure
+
+Hiện trạng: BullMQ + in-process fallback (disabled workers).
+
+Action:
+
+Chuẩn hóa interface QueuePort (enqueue/getJob/updateState) để workers local/remote hoán đổi dễ.
+
+Idempotency: X-Idempotency-Key → jobId = sha256(payload+key); duplicate → 409/return existing.
+
+Request collapsing: hash(pHash|URL) với TTL lock 30s → tránh N job trùng.
+
+Priority queues: high/default/low; DLQ (dead-letter) + requeue policy.
+
+Retry policy: maxAttempts=3, backoff=linear+jitter, poison message → DLQ.
+
+4) Timeouts, Retries, Circuit Breakers
+
+Hiện trạng: đã định hướng async.
+
+Action (chuẩn hoá global):
+
+Budget: hard cap 20–25s/job (Phase 1), provider timeout 4–6s.
+
+Retries: 1 lần/provider (network/transient); không retry lỗi 4xx.
+
+Circuit breaker trên từng provider (Vision/Bing/Wayback): open 30–120s khi error-rate > threshold.
+
+5) Caching L1/L2/L3 (scaffold sẵn)
+
+L1 – in-process: memo (60–120s) theo (pHash|URL).
+L2 – Redis: result:{provider}:{hash} TTL 7–30d; zstd/gzip payload > 2KB; add schema_version.
+L3 – DB: normalized candidates + evidence, có “capability version” để invalidate khi thay đổi thuật toán.
+
+Anti-stampede:
+
+Singleflight lock (lock:{hash} TTL 30s).
+
+Stale-while-revalidate: trả cache cũ + trigger refresh async.
+
+6) API v2 Hardening
+
+OpenAPI với schema strict; input guard: max image size, content-type whitelist.
+
+Idempotency (đã nói), pagination & job status endpoint (/api/v2/jobs/{id}).
+
+Rate-limit theo API key (leaky bucket).
+
+SSRF hardening khi fetch URL ảnh: allowlist schemes (http/https), block private IP, DNS-pinning.
+
+7) Observability (bắt buộc cho Phase 2)
+
+Metrics (Prometheus):
+
+orc_request_latency_ms{route}, orc_provider_latency_ms{name}, orc_cache_hit_ratio{layer},
+orc_queue_depth{priority}, orc_job_failures_total{reason},
+orc_health_state{dependency}, orc_collapsing_saved_calls_total.
+Tracing: OpenTelemetry end-to-end (API → orchestrator → provider).
+Logging: JSON + correlation-id; redact PII/URLs nếu cần.
+
+Dashboards tối thiểu:
+
+Overview: p50/p95 latency, error rate, queue depth.
+
+Provider: success/timeout/circuit state.
+
+Cache: hit ratio L1/L2/L3, eviction.
+
+8) Error Taxonomy & Contracts
+
+Chuẩn hóa mã lỗi (machine-actionable):
+
+E_DEP_DOWN (503), E_TIMEOUT (504), E_RATE_LIMITED (429),
+E_BAD_IMAGE (422), E_SSRF_BLOCKED (400), E_PROVIDER_FAIL (502),
+E_IDEMPOTENT_REPLAY (409).
+Phản hồi kèm hint, retry_after, correlation_id.
+
+9) Security & Compliance
+
+Auth: API key/JWT; RBAC nếu có dashboard.
+
+Secrets: luôn qua Secret Manager/Vault.
+
+Data lifecycle: TTL ảnh tạm 7–30d; S3 bucket policy + SSE-KMS.
+
+Robots/ToS: cờ RESPECT_ROBOTS=true (prod), chỉ headless khi cần & hợp lệ.
+
+10) Worker Runtime & Shutdown
+
+Concurrency mỗi worker theo CPU/I/O; cấu hình maxConcurrentJobs.
+
+Graceful shutdown: SIGTERM → stop accepting jobs → finish inflight → flush logs/metrics.
+
+Memory guard: restart worker khi RSS > ngưỡng (leak safety).
+
+11) Test Strategy (để “đóng” Foundation)
+
+Unit: Redis factory, idempotency, request collapsing.
+
+Contract/Integration: health probes, queue DLQ, provider timeouts.
+
+Load: 200–500 RPS burst → đảm bảo queue backpressure, không OOM.
+
+Chaos/FI: bật “Redis down”, “Provider flakey”, “Network slow” toggles; health phản ứng đúng (503 on /ready).
+
+Soak: 24–48h chạy nền, check memory drift, reconnect stability.
+
+12) Phase-2 Ready Checklist (thực thi ngay)
+
+ Tách /live – /ready – /startup + dependency_matrix + status codes.
+
+ RedisClientFactory + guard ALLOW_MOCK_IN_PROD=false.
+
+ Idempotency key + jobId dedupe + request collapsing lock.
+
+ Queue: priority, DLQ, retry policy tiêu chuẩn.
+
+ Global timeouts + circuit breakers per-provider.
+
+ L1/L2/L3 cache skeleton + singleflight + schema_version.
+
+ OpenAPI + rate-limit + SSRF allowlist.
+
+ Metrics/Logs/Tracing + 2 dashboard cơ bản.
+
+ Error taxonomy + response contract.
+
+ Graceful shutdown + memory guard.
